@@ -1,0 +1,29 @@
+supplier_discovery:
+  description: >
+    Find 3 to 5 German suppliers for {material} in {region}. Use advanced query formulation,
+    prioritize official company websites and sustainability pages, and avoid duplicate entities.
+  expected_output: >
+    A shortlist of 3 to 5 suppliers with company name, official website, location signal,
+    and one-line relevance note.
+  agent: sourcing_specialist
+
+audit_suppliers:
+  description: >
+    Audit each shortlisted supplier against LkSG-aligned indicators:
+    carbon footprint disclosure, human rights policy evidence, and ISO certifications.
+    If sustainability evidence is missing, explicitly return warning status with rationale.
+  expected_output: >
+    Structured compliance output containing Pass, Fail, or Warning per criterion,
+    citations to evidence sources, and overall risk notes.
+  agent: lksg_compliance_auditor
+
+procurement_recommendation:
+  description: >
+    Synthesize the audit into a final recommendation report with bilingual sections
+    in German and English, including supplier ranking rationale and risk trade-offs.
+    Keep output concise: maximum 3 suppliers, short rationales, no long quotations,
+    and no section longer than 120 words.
+  expected_output: >
+    A compact JSON object for final recommendation data in DE/EN with clear next
+    actions for procurement, written in compact executive style.
+  agent: procurement_strategist
