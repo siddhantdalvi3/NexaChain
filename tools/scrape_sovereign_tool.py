@@ -94,7 +94,7 @@ class ScrapeSovereignTool:
         self.timeout_seconds = timeout_seconds
         self.max_retries = max(
             max_retries if max_retries is not None else int(
-                os.getenv("TOOL_MAX_RETRIES", "2")),
+                os.getenv("TOOL_MAX_RETRIES", "1")),
             0,
         )
         self.failure_threshold = max(
