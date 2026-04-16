@@ -21,8 +21,17 @@ class EvidenceItem(BaseModel):
 
     title: str
     source_url: HttpUrl | None = None
+    issuer: str | None = None
     excerpt: str
     source_confidence: float = Field(ge=0.0, le=1.0, default=0.5)
+
+    @model_validator(mode="after")
+    def enforce_evidence_provenance(self) -> EvidenceItem:
+        issuer = (self.issuer or "").strip()
+        if self.source_url is None and not issuer:
+            raise ValueError(
+                "Evidence item requires source_url or issuer for provenance.")
+        return self
 
 
 class ComplianceCriterion(BaseModel):
