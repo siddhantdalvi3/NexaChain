@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from pydantic import BaseModel, Field, HttpUrl, model_validator
+from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
 
 
 class AuditStatus(StrEnum):
@@ -25,6 +25,18 @@ class EvidenceItem(BaseModel):
     excerpt: str
     source_confidence: float = Field(ge=0.0, le=1.0, default=0.5)
 
+    @field_validator("title", "excerpt", mode="before")
+    @classmethod
+    def enforce_non_empty_text(cls, value: object) -> str:
+        if value is None:
+            raise ValueError("Evidence text fields must not be null.")
+        if not isinstance(value, str):
+            raise ValueError("Evidence text fields must be strings.")
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Evidence text fields must not be blank.")
+        return normalized
+
     @model_validator(mode="after")
     def enforce_evidence_provenance(self) -> EvidenceItem:
         issuer = (self.issuer or "").strip()
@@ -41,6 +53,25 @@ class ComplianceCriterion(BaseModel):
     status: AuditStatus
     rationale: str
     evidence: list[EvidenceItem] = Field(default_factory=list)
+
+    @field_validator("criterion", "rationale", mode="before")
+    @classmethod
+    def enforce_required_text(cls, value: object) -> str:
+        if value is None:
+            raise ValueError("Criterion fields must not be null.")
+        if not isinstance(value, str):
+            raise ValueError("Criterion fields must be strings.")
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Criterion fields must not be blank.")
+        return normalized
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def enforce_status_not_null(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("status must not be null.")
+        return value
 
     @model_validator(mode="after")
     def enforce_pass_evidence(self) -> ComplianceCriterion:
@@ -69,6 +100,48 @@ class SupplierComplianceReport(BaseModel):
 
     recommendation_de: str
     recommendation_en: str
+
+    @field_validator(
+        "supplier_name",
+        "material",
+        "region",
+        "recommendation_de",
+        "recommendation_en",
+        mode="before",
+    )
+    @classmethod
+    def enforce_non_null_text_fields(cls, value: object) -> str:
+        if value is None:
+            raise ValueError("Supplier report text fields must not be null.")
+        if not isinstance(value, str):
+            raise ValueError("Supplier report text fields must be strings.")
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Supplier report text fields must not be blank.")
+        return normalized
+
+    @field_validator("overall_status", mode="before")
+    @classmethod
+    def enforce_overall_status_not_null(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("overall_status must not be null.")
+        return value
+
+    @field_validator("risk_flags", mode="before")
+    @classmethod
+    def enforce_risk_flags_shape(cls, value: object) -> object:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("risk_flags must be a list of strings.")
+        for item in value:
+            if item is None:
+                raise ValueError("risk_flags entries must not be null.")
+            if not isinstance(item, str):
+                raise ValueError("risk_flags entries must be strings.")
+            if not item.strip():
+                raise ValueError("risk_flags entries must not be blank.")
+        return value
 
     @model_validator(mode="after")
     def enforce_overall_status(self) -> SupplierComplianceReport:

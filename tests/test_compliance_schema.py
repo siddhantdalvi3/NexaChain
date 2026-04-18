@@ -131,3 +131,61 @@ def test_compliance_report_valid() -> None:
     )
 
     assert report.pass_rate == 0.0
+
+
+def test_criterion_rejects_null_status() -> None:
+    try:
+        ComplianceCriterion(
+            criterion="Human Rights",
+            status=None,
+            rationale="Missing status",
+            evidence=[],
+        )
+    except ValidationError:
+        return
+
+    raise AssertionError("Expected validation error for null criterion status")
+
+
+def test_supplier_report_rejects_null_overall_status() -> None:
+    try:
+        SupplierComplianceReport(
+            supplier_name="Example GmbH",
+            supplier_url="https://example.com",
+            material="Green Steel",
+            region="Baden-Wuerttemberg",
+            carbon_footprint=_criterion(AuditStatus.PASS),
+            human_rights_policy=_criterion(AuditStatus.PASS),
+            iso_certifications=_criterion(AuditStatus.PASS),
+            overall_status=None,
+            confidence_score=0.8,
+            recommendation_de="Empfehlung",
+            recommendation_en="Recommendation",
+        )
+    except ValidationError:
+        return
+
+    raise AssertionError(
+        "Expected validation error for null supplier overall_status")
+
+
+def test_supplier_report_rejects_blank_recommendation() -> None:
+    try:
+        SupplierComplianceReport(
+            supplier_name="Example GmbH",
+            supplier_url="https://example.com",
+            material="Green Steel",
+            region="Baden-Wuerttemberg",
+            carbon_footprint=_criterion(AuditStatus.PASS),
+            human_rights_policy=_criterion(AuditStatus.PASS),
+            iso_certifications=_criterion(AuditStatus.PASS),
+            overall_status=AuditStatus.PASS,
+            confidence_score=0.85,
+            recommendation_de="  ",
+            recommendation_en="Recommendation",
+        )
+    except ValidationError:
+        return
+
+    raise AssertionError(
+        "Expected validation error for blank recommendation field")
