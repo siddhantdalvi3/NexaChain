@@ -9,7 +9,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, Field
 
-FIRECRAWL_SCRAPE_ENDPOINT = "https://api.firecrawl.dev/v1/scrape"
+FIRECRAWL_SCRAPE_ENDPOINT = "https://api.firecrawl.dev/v2/scrape"
 
 SUSTAINABILITY_KEYWORDS = (
     "nachhaltigkeit",
@@ -50,6 +50,20 @@ def _truncate_text(value: str, max_chars: int) -> str:
 def _strip_control_chars(value: str) -> str:
     """Remove non-printable control characters that can destabilize prompts."""
     return "".join(ch for ch in value if ch.isprintable() or ch in "\n\t")
+
+
+def _is_permanent_error(exc: Exception) -> bool:
+    """Return True for client errors that a retry cannot fix. 429 (rate limit) can be retried."""
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    status = exc.response.status_code
+    return 400 <= status < 500 and status != 429
+
+
+def _describe_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
 
 
 class ScrapeWarning(BaseModel):
@@ -173,7 +187,7 @@ class ScrapeSovereignTool:
                 break
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
-                if attempt < total_attempts:
+                if attempt < total_attempts and not _is_permanent_error(exc):
                     continue
 
                 self._register_failure()
@@ -188,8 +202,8 @@ class ScrapeSovereignTool:
                 warning_code = ("invalid_response" if isinstance(
                     exc, ValueError) else "request_failed")
                 message = (
-                    "Firecrawl request failed after "
-                    f"{total_attempts} attempt(s): {type(exc).__name__}.")
+                    f"Firecrawl request failed after {attempt} attempt(s): "
+                    f"{_describe_error(exc)}.")
                 if self._is_circuit_open():
                     message = f"{message} Circuit breaker opened."
 
@@ -211,7 +225,6 @@ class ScrapeSovereignTool:
 
         markdown = self._extract_markdown(body)
         markdown = _strip_control_chars(markdown)
-        markdown = _truncate_text(markdown, self.markdown_max_chars)
         if not markdown.strip():
             return self._empty_with_warning(
                 url=url,
@@ -219,7 +232,9 @@ class ScrapeSovereignTool:
                 message="Supplier website returned no markdown content.",
             )
 
+        # Search the whole page before shortening it for the prompt.
         snippets = self._extract_sustainability_snippets(markdown)
+        markdown = _truncate_text(markdown, self.markdown_max_chars)
         warnings: list[ScrapeWarning] = []
 
         if not snippets:

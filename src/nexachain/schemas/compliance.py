@@ -86,6 +86,7 @@ class SupplierComplianceReport(BaseModel):
 
     supplier_name: str
     supplier_url: HttpUrl | None = None
+    german_address: str | None = None
     material: str
     region: str
 

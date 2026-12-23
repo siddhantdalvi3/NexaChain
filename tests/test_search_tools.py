@@ -55,7 +55,7 @@ def test_build_german_supplier_query_contains_german_constraints() -> None:
         material="Green Steel",
         region="Baden-Wuerttemberg",
     )
-    assert "site:.de" in query
+    assert "Hersteller" in query
     assert "Green Steel" in query
     assert "Baden-Wuerttemberg" in query
 
@@ -81,6 +81,11 @@ def test_search_parses_serper_results(monkeypatch) -> None:
                 "link": "https://ecosteel.de",
                 "snippet":
                 "Nachhaltigkeit and ISO 14001 certified operations.",
+            },
+            {
+                "title": "Annual report",
+                "link": "https://ecosteel.de/files/Report.PDF?v=2",
+                "snippet": "ISO 14001",
             },
             {
                 "title": "Invalid Result",

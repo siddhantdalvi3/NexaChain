@@ -6,22 +6,40 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, TypeVar
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
 import yaml
 from crewai import Agent, Crew, Process, Task
-from crewai.tools import tool
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from nexachain.config.settings import AppSettings, get_settings
 from nexachain.persistence import append_jsonl_record
-from nexachain.schemas.compliance import ComplianceReport
+from nexachain.reporting import (
+    Page,
+    check_audit,
+    collect_evidence,
+    describe_findings,
+    find_german_address,
+    format_evidence,
+    overall_status,
+    strip_code_fence,
+    summarize,
+    verified_share,
+)
+from nexachain.schemas.compliance import (
+    ComplianceCriterion,
+    ComplianceReport,
+    SupplierComplianceReport,
+)
+from nexachain.schemas.draft import Recommendation, Shortlist, SupplierAudit
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = PROJECT_ROOT / "config"
@@ -30,22 +48,23 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 
 from tools.scrape_sovereign_tool import ScrapeSovereignTool  # noqa: E402
-from tools.search_tools import search_german_companies  # noqa: E402
+from tools.search_tools import SupplierSearchResponse, search_german_companies  # noqa: E402
 
-EXPECTED_TASK_SEQUENCE = (
-    "supplier_discovery",
-    "audit_suppliers",
-    "procurement_recommendation",
-)
+# What to look for on each supplier's own website.
+TOPIC_QUERIES = {
+    "human_rights": 'Menschenrechte OR "human rights" OR Verhaltenskodex OR LkSG',
+    "iso": 'Zertifikate "ISO 9001" OR "ISO 14001" OR "ISO 45001" OR "ISO 50001"',
+    "imprint": "Impressum",
+}
 
 AuditEventHandler = Callable[[str, str, str], None]
+FormT = TypeVar("FormT", bound=BaseModel)
 
 
 @dataclass
 class _CacheEntry:
     created_at: datetime
-    kind: str
-    payload: dict[str, Any]
+    report: ComplianceReport
 
 
 @dataclass
@@ -87,47 +106,18 @@ def _evict_expired_cache(ttl_seconds: int) -> None:
         _RUN_CACHE.pop(key, None)
 
 
-def _cache_get(
-        key: tuple[str, str]) -> ComplianceReport | dict[str, Any] | None:
+def _cache_get(key: tuple[str, str]) -> ComplianceReport | None:
     entry = _RUN_CACHE.get(key)
-    if entry is None:
-        return None
-
-    if entry.kind == "report":
-        try:
-            return ComplianceReport.model_validate(entry.payload)
-        except ValidationError:
-            _RUN_CACHE.pop(key, None)
-            return None
-
-    return dict(entry.payload)
+    return entry.report.model_copy(deep=True) if entry else None
 
 
-def _cache_put(
-    *,
-    key: tuple[str, str],
-    result: ComplianceReport | dict[str, Any],
-    max_entries: int,
-) -> None:
-    if isinstance(result, ComplianceReport):
-        kind = "report"
-        payload = result.model_dump(mode="json")
-    else:
-        kind = "fallback"
-        payload = dict(result)
-
+def _cache_put(*, key: tuple[str, str], report: ComplianceReport, max_entries: int) -> None:
     _RUN_CACHE[key] = _CacheEntry(
-        created_at=datetime.now(UTC),
-        kind=kind,
-        payload=payload,
+        created_at=datetime.now(UTC), report=report.model_copy(deep=True)
     )
-
-    if len(_RUN_CACHE) <= max_entries:
-        return
-
-    oldest_key = min(_RUN_CACHE,
-                     key=lambda item_key: _RUN_CACHE[item_key].created_at)
-    _RUN_CACHE.pop(oldest_key, None)
+    if len(_RUN_CACHE) > max_entries:
+        oldest_key = min(_RUN_CACHE, key=lambda item_key: _RUN_CACHE[item_key].created_at)
+        _RUN_CACHE.pop(oldest_key, None)
 
 
 def _record_telemetry(*, duration_ms: float, cache_hit: bool,
@@ -287,13 +277,13 @@ def _resolve_llm_model(default_model: str) -> str:
     """Resolve provider-qualified model string and enforce Ollama-only runtime."""
     normalized = default_model.strip()
     if not normalized:
-        return "ollama/llama3.2:latest"
+        return "ollama/mistral:latest"
 
     if normalized.startswith("ollama/"):
         return normalized
 
     if normalized.startswith("openai/") or normalized.startswith("gpt-"):
-        return "ollama/llama3.2:latest"
+        return "ollama/mistral:latest"
 
     if "/" in normalized:
         _provider, model_name = normalized.split("/", maxsplit=1)
@@ -351,211 +341,223 @@ def _check_ollama_model_health(
     return True, "ok"
 
 
-def _coerce_tool_url_arg(value: Any) -> str | None:
-    """Coerce tool input value into URL string when possible."""
-    if isinstance(value, str):
-        candidate = value.strip()
-        return candidate or None
-
-    if isinstance(value, dict):
-        for key in ("url", "link", "website", "source_url"):
-            child = value.get(key)
-            if isinstance(child, str):
-                candidate = child.strip()
-                if candidate:
-                    return candidate
-            if isinstance(child, dict):
-                nested = _coerce_tool_url_arg(child)
-                if nested:
-                    return nested
-
-    return None
-
-
 def build_agents(settings: AppSettings | None = None) -> dict[str, Agent]:
     """Create agents from YAML configuration."""
     resolved_settings = settings or get_settings()
-    config = _load_yaml_file(CONFIG_DIR / "agents.yaml")
-    scrape_tool = ScrapeSovereignTool(
-        api_key=resolved_settings.firecrawl_api_key,
-        timeout_seconds=resolved_settings.request_timeout_seconds,
-        max_retries=resolved_settings.tool_max_retries,
-        failure_threshold=resolved_settings.circuit_breaker_failure_threshold,
-        recovery_seconds=resolved_settings.circuit_breaker_recovery_seconds,
-        markdown_max_chars=resolved_settings.scrape_markdown_max_chars,
-        evidence_snippet_max_chars=resolved_settings.
-        scrape_evidence_snippet_max_chars,
-    )
-    resolved_llm = _resolve_llm_model(resolved_settings.default_model)
-    if resolved_llm.startswith("ollama/"):
-        os.environ["OLLAMA_API_BASE"] = str(resolved_settings.ollama_base_url)
+    os.environ["OLLAMA_API_BASE"] = str(resolved_settings.ollama_base_url)
     os.environ.pop("OPENAI_API_KEY", None)
     os.environ.pop("OPENAI_BASE_URL", None)
 
-    @tool("search_german_companies")
-    def configured_supplier_search(
-        material: str,
-        region: str,
-        limit: int = 5,
-    ) -> dict[str, Any]:
-        """Search German suppliers for a material and region."""
-        response = search_german_companies(
-            material=material,
-            region=region,
-            limit=limit,
-            timeout_seconds=resolved_settings.request_timeout_seconds,
-            max_retries=resolved_settings.tool_max_retries,
-            failure_threshold=resolved_settings.
-            circuit_breaker_failure_threshold,
-            recovery_seconds=resolved_settings.
-            circuit_breaker_recovery_seconds,
-            snippet_max_chars=resolved_settings.search_snippet_max_chars,
-        )
-
-        slim_suppliers: list[dict[str, Any]] = []
-        for supplier in response.suppliers:
-            slim_suppliers.append({
-                "name":
-                supplier.name,
-                "website":
-                str(supplier.website),
-                "snippet":
-                supplier.snippet,
-                "sustainability_hint":
-                supplier.sustainability_hint,
-            })
-
-        return {
-            "suppliers": slim_suppliers,
-            "warnings": response.warnings,
-        }
-
-    @tool("scrape_supplier_site")
-    def configured_scrape_site(url: Any) -> dict[str, Any]:
-        """Scrape a supplier website and extract sustainability evidence snippets."""
-        normalized_url = _coerce_tool_url_arg(url)
-        if normalized_url is None:
-            return {
-                "error": "invalid_url_argument",
-                "message":
-                "Could not extract a valid URL string from tool arguments.",
-                "received": str(url)[:300],
-            }
-
-        result = scrape_tool.scrape(normalized_url)
-        return result.model_dump(mode="json")
-
-    agent_map: dict[str, Agent] = {}
-
-    for agent_name, item in config.items():
-        if not isinstance(item, dict):
-            continue
-
-        tools: list[Any] = []
-        if agent_name == "sourcing_specialist":
-            tools.append(configured_supplier_search)
-        if agent_name == "lksg_compliance_auditor":
-            tools.append(configured_scrape_site)
-
-        agent_map[agent_name] = Agent(
-            role=str(item.get("role", "")),
-            goal=str(item.get("goal", "")),
-            backstory=str(item.get("backstory", "")),
-            allow_delegation=bool(item.get("allow_delegation", False)),
-            verbose=bool(item.get("verbose", False)),
+    return {
+        name: Agent(
+            role=str(item["role"]),
+            goal=str(item["goal"]),
+            backstory=str(item["backstory"]),
+            allow_delegation=False,
+            verbose=resolved_settings.show_raw_thoughts,
             max_iter=resolved_settings.max_iterations,
             max_retry_limit=resolved_settings.agent_max_retry_limit,
-            max_execution_time=resolved_settings.
-            agent_max_execution_time_seconds,
-            llm=resolved_llm,
-            tools=tools,
+            max_execution_time=resolved_settings.agent_max_execution_time_seconds,
+            llm=_resolve_llm_model(resolved_settings.default_model),
         )
+        for name, item in _load_yaml_file(CONFIG_DIR / "agents.yaml").items()
+    }
 
-    return agent_map
+
+class NoSuppliersError(RuntimeError):
+    """The search found no usable supplier."""
 
 
-def build_tasks(
+class InvalidAnswerError(ValueError):
+    """The model's answer did not fit the requested form."""
+
+
+def ask_agent(
     agents: dict[str, Agent],
+    task_name: str,
+    form: type[FormT],
+    inputs: dict[str, str],
+    settings: AppSettings,
+) -> FormT:
+    """Run one task from the YAML configuration and return the filled-in form."""
+    config = _load_yaml_file(CONFIG_DIR / "tasks.yaml")[task_name]
+    agent = agents[config["agent"]]
+    # Page text can contain braces, so it is inserted here and not by CrewAI's own templating.
+    task = Task(
+        description=config["description"].format(**inputs),
+        expected_output=config["expected_output"],
+        agent=agent,
+        output_pydantic=form,
+    )
+    crew = Crew(
+        agents=[agent],
+        tasks=[task],
+        process=Process.sequential,
+        verbose=settings.show_raw_thoughts,
+    )
+    output = crew.kickoff()
+    answer = getattr(output, "pydantic", None)
+    if isinstance(answer, form):
+        return answer
+    raw = str(getattr(output, "raw", ""))
+    try:
+        return form.model_validate_json(strip_code_fence(raw))
+    except ValidationError as exc:
+        raise InvalidAnswerError(f"{task_name}: {exc.errors()[0]['msg']}") from exc
+
+
+def _search(
+    settings: AppSettings, material: str, region: str, limit: int, query: str | None = None
+) -> SupplierSearchResponse:
+    return search_german_companies(
+        material=material,
+        region=region,
+        limit=limit,
+        query=query,
+        api_key=settings.serper_api_key,
+        timeout_seconds=settings.request_timeout_seconds,
+        max_retries=settings.tool_max_retries,
+        failure_threshold=settings.circuit_breaker_failure_threshold,
+        recovery_seconds=settings.circuit_breaker_recovery_seconds,
+        snippet_max_chars=settings.search_snippet_max_chars,
+    )
+
+
+def _collect_pages(
+    url: str,
     material: str,
     region: str,
-) -> list[Task]:
-    """Create tasks from YAML configuration."""
-    config = _load_yaml_file(CONFIG_DIR / "tasks.yaml")
-    missing_tasks = [
-        name for name in EXPECTED_TASK_SEQUENCE if name not in config
-    ]
-    if missing_tasks:
-        missing = ", ".join(missing_tasks)
-        raise KeyError(f"Task config is missing required tasks: {missing}")
+    scraper: ScrapeSovereignTool,
+    settings: AppSettings,
+    event_handler: AuditEventHandler | None,
+) -> dict[str, Page]:
+    """Scrape the page found first, plus the best page per topic on the same website."""
+    host = (urlsplit(url).hostname or "").removeprefix("www.")
 
-    tasks: list[Task] = []
+    def find(topic: str) -> str | None:
+        query = f"site:{host} {TOPIC_QUERIES[topic]}"
+        results = _search(settings, material, region, limit=1, query=query).suppliers
+        return str(results[0].website) if results else None
 
-    for task_name in EXPECTED_TASK_SEQUENCE:
-        item = config.get(task_name)
-        if not isinstance(item, dict):
-            raise TypeError(f"Task config for {task_name} must be a mapping.")
+    with ThreadPoolExecutor(max_workers=len(TOPIC_QUERIES)) as pool:
+        found = dict(zip(TOPIC_QUERIES, pool.map(find, TOPIC_QUERIES), strict=True))
+        topics = {"start": url} | {topic: link for topic, link in found.items() if link}
+        urls = list(dict.fromkeys(topics.values()))
+        scraped = dict(zip(urls, pool.map(scraper.scrape, urls), strict=True))
 
-        agent_key = str(item.get("agent", ""))
-        task_agent = agents.get(agent_key)
-        if task_agent is None:
-            raise KeyError(
-                f"Task {task_name} references unknown agent: {agent_key}")
+    for link, result in scraped.items():
+        if not result.markdown:
+            _emit_event(
+                event_handler, "audit", f"{link}: {result.warnings[0].message}", "warning"
+            )
+    return {topic: Page(link, scraped[link].markdown) for topic, link in topics.items()}
 
-        description = str(item.get("description", "")).format(
-            material=material,
-            region=region,
+
+def _shortlist(
+    agents: dict[str, Agent], material: str, region: str, settings: AppSettings
+) -> list[tuple[str, str]]:
+    """Search for suppliers and let the sourcing agent pick from the results."""
+    response = _search(settings, material, region, limit=8)
+    results = response.suppliers
+    if not results:
+        raise NoSuppliersError("; ".join(response.warnings) or "The search returned no results.")
+
+    listing = "\n".join(
+        f"{number}. {item.name} | {item.website} | {item.snippet}"
+        for number, item in enumerate(results, start=1)
+    )
+    answer = ask_agent(
+        agents,
+        "supplier_discovery",
+        Shortlist,
+        {"material": material, "region": region, "search_results": listing},
+        settings,
+    )
+    # Keep only picks that point to a real search result, one per website.
+    picks: dict[str, tuple[str, str]] = {}
+    for pick in answer.suppliers:
+        if 1 <= pick.result_number <= len(results):
+            website = results[pick.result_number - 1].website
+            picks.setdefault(website.host or "", (pick.company_name, str(website)))
+    if not picks:
+        raise NoSuppliersError("None of the search results was picked as a supplier.")
+    return list(picks.values())
+
+
+def audit_material(
+    material: str,
+    region: str,
+    settings: AppSettings,
+    event_handler: AuditEventHandler | None = None,
+) -> ComplianceReport:
+    """Search, scrape, audit and write the report. The code calls the tools, not the model."""
+    agents = build_agents(settings)
+    scraper = ScrapeSovereignTool(
+        api_key=settings.firecrawl_api_key,
+        timeout_seconds=settings.request_timeout_seconds,
+        max_retries=settings.tool_max_retries,
+        failure_threshold=settings.circuit_breaker_failure_threshold,
+        recovery_seconds=settings.circuit_breaker_recovery_seconds,
+        markdown_max_chars=settings.scrape_markdown_max_chars,
+        evidence_snippet_max_chars=settings.scrape_evidence_snippet_max_chars,
+    )
+
+    _emit_event(event_handler, "search", f"Searching suppliers for {material} in {region}")
+    suppliers: list[SupplierComplianceReport] = []
+    checked: dict[str, dict[str, ComplianceCriterion]] = {}
+    for name, url in _shortlist(agents, material, region, settings):
+        _emit_event(event_handler, "audit", f"Checking {name} ({url})")
+        pages = _collect_pages(url, material, region, scraper, settings, event_handler)
+        address = find_german_address([pages["imprint"]] if "imprint" in pages else [])
+        evidence = collect_evidence(
+            [page for topic, page in pages.items() if topic != "imprint"]
+        )
+        audit = None
+        if any(evidence.values()):
+            audit = ask_agent(
+                agents,
+                "audit_supplier",
+                SupplierAudit,
+                {"supplier": name, "evidence": format_evidence(evidence)},
+                settings,
+            )
+        criteria = check_audit(audit, evidence)
+        finding = describe_findings(name, criteria)
+        checked[name] = criteria
+        advice = ask_agent(
+            agents,
+            "supplier_recommendation",
+            Recommendation,
+            {"material": material, "findings": finding},
+            settings,
+        )
+        suppliers.append(
+            SupplierComplianceReport.model_validate(
+                {
+                    "supplier_name": name,
+                    "supplier_url": url,
+                    "german_address": address,
+                    "material": material,
+                    "region": region,
+                    **criteria,
+                    "overall_status": overall_status(criteria),
+                    "confidence_score": verified_share(criteria),
+                    "risk_flags": [flag for flag in advice.risk_flags if flag.strip()]
+                    + ([] if address else ["No German address found on the website"]),
+                    "recommendation_de": advice.recommendation_de,
+                    "recommendation_en": advice.recommendation_en,
+                }
+            )
         )
 
-        task_kwargs: dict[str, Any] = {
-            "description": description,
-            "expected_output": str(item.get("expected_output", "")),
-            "agent": task_agent,
-        }
-
-        if task_name == "audit_suppliers" and tasks:
-            task_kwargs["context"] = [tasks[0]]
-
-        if task_name == "procurement_recommendation" and tasks:
-            task_kwargs["context"] = [tasks[-1]]
-
-        tasks.append(Task(**task_kwargs))
-
-    return tasks
-
-
-def _validate_report_candidate(
-        candidate: Any) -> tuple[ComplianceReport | None, str | None]:
-    """Try to coerce one candidate payload into ComplianceReport."""
-    if candidate is None:
-        return None, "candidate was empty"
-
-    if isinstance(candidate, ComplianceReport):
-        return candidate, None
-
-    if isinstance(candidate, dict):
-        try:
-            return ComplianceReport.model_validate(candidate), None
-        except ValidationError as exc:
-            return None, f"dict payload failed schema validation: {exc.errors()[0]['msg']}"
-
-    if isinstance(candidate, str):
-        try:
-            return ComplianceReport.model_validate_json(candidate), None
-        except ValidationError:
-            try:
-                parsed = json.loads(candidate)
-            except json.JSONDecodeError as exc:
-                return None, f"string payload was not JSON: {exc.msg}"
-
-            if not isinstance(parsed, dict):
-                return None, "JSON payload was not an object"
-
-            try:
-                return ComplianceReport.model_validate(parsed), None
-            except ValidationError as exc:
-                return None, f"JSON payload failed schema validation: {exc.errors()[0]['msg']}"
-
-    return None, f"unsupported payload type: {type(candidate).__name__}"
+    summary_de, summary_en = summarize(material, checked)
+    return ComplianceReport(
+        material=material,
+        region=region,
+        suppliers=suppliers,
+        executive_summary_de=summary_de,
+        executive_summary_en=summary_en,
+    )
 
 
 def _deterministic_fallback(
@@ -586,106 +588,53 @@ def _deterministic_fallback(
     }
 
 
-def create_crew(
-    material: str,
-    region: str,
-    settings: AppSettings | None = None,
-) -> Crew:
-    """Create a sequential CrewAI pipeline."""
-    resolved_settings = settings or get_settings()
-    agents = build_agents(resolved_settings)
-    tasks = build_tasks(agents=agents, material=material, region=region)
-
-    return Crew(
-        agents=list(agents.values()),
-        tasks=tasks,
-        process=Process.sequential,
-        verbose=resolved_settings.show_raw_thoughts,
-    )
-
-
 def run_audit(
     material: str,
     region: str,
     settings: AppSettings | None = None,
     event_handler: AuditEventHandler | None = None,
 ) -> ComplianceReport | dict[str, Any]:
-    """Run a full crew audit and attempt schema validation."""
+    """Run a full audit. Returns a report, or a warning payload if no valid report was produced."""
     started = perf_counter()
     run_id = uuid4().hex
     resolved_settings = settings or get_settings()
     resolved_model = _resolve_llm_model(resolved_settings.default_model)
     key = _cache_key(material, region)
 
-    _evict_expired_cache(resolved_settings.cache_ttl_seconds)
-    cached = _cache_get(key)
-    if cached is not None:
+    def record(*, cache_hit: bool, fallback: bool, source: str) -> None:
         duration_ms = (perf_counter() - started) * 1000
-        _emit_event(event_handler, "cache",
-                    "Cache hit for material-region request")
-        _record_telemetry(
-            duration_ms=duration_ms,
-            cache_hit=True,
-            fallback=not isinstance(cached, ComplianceReport),
-        )
+        _record_telemetry(duration_ms=duration_ms, cache_hit=cache_hit, fallback=fallback)
         _persist_telemetry_event(
             settings=resolved_settings,
             run_id=run_id,
             material=material,
             region=region,
             duration_ms=duration_ms,
-            cache_hit=True,
-            fallback=not isinstance(cached, ComplianceReport),
-            source="cache",
+            cache_hit=cache_hit,
+            fallback=fallback,
+            source=source,
             event_handler=event_handler,
         )
+
+    def fail(reason: str, errors: list[str], raw_result: Any, source: str) -> dict[str, Any]:
+        # Failures are not cached, so the next attempt runs again.
+        record(cache_hit=False, fallback=True, source=source)
+        return _deterministic_fallback(
+            material=material,
+            region=region,
+            reason=reason,
+            errors=errors,
+            raw_result=raw_result,
+        )
+
+    _evict_expired_cache(resolved_settings.cache_ttl_seconds)
+    cached = _cache_get(key)
+    if cached is not None:
+        _emit_event(event_handler, "cache", "Cache hit for material-region request")
+        record(cache_hit=True, fallback=False, source="cache")
         return cached
 
-    _emit_event(event_handler, "cache",
-                "Cache miss for material-region request")
-
-    if resolved_settings.llm_preflight_enabled and resolved_model.startswith(
-            "ollama/"):
-        model_name = _extract_model_name(resolved_model)
-        healthy, reason = _check_ollama_model_health(
-            base_url=str(resolved_settings.ollama_base_url),
-            model_name=model_name,
-            timeout_seconds=resolved_settings.llm_preflight_timeout_seconds,
-        )
-        if not healthy:
-            _emit_event(event_handler, "preflight", reason, "warning")
-            fallback = _deterministic_fallback(
-                material=material,
-                region=region,
-                reason=f"LLM preflight failed: {reason}",
-                errors=[
-                    "preflight_error: ollama_unhealthy_or_model_unavailable"
-                ],
-                raw_result=reason,
-            )
-            _cache_put(
-                key=key,
-                result=fallback,
-                max_entries=resolved_settings.cache_max_entries,
-            )
-            duration_ms = (perf_counter() - started) * 1000
-            _record_telemetry(
-                duration_ms=duration_ms,
-                cache_hit=False,
-                fallback=True,
-            )
-            _persist_telemetry_event(
-                settings=resolved_settings,
-                run_id=run_id,
-                material=material,
-                region=region,
-                duration_ms=duration_ms,
-                cache_hit=False,
-                fallback=True,
-                source="preflight",
-                event_handler=event_handler,
-            )
-            return fallback
+    _emit_event(event_handler, "cache", "Cache miss for material-region request")
 
     if _is_llm_runner_circuit_open():
         reason = (
@@ -693,46 +642,29 @@ def run_audit(
             "runner-stop failures. Skipping crew kickoff until recovery window ends."
         )
         _emit_event(event_handler, "preflight", reason, "warning")
-        fallback = _deterministic_fallback(
-            material=material,
-            region=region,
-            reason=reason,
-            errors=["preflight_error: llm_runner_circuit_open"],
-            raw_result=reason,
-        )
-        _cache_put(
-            key=key,
-            result=fallback,
-            max_entries=resolved_settings.cache_max_entries,
-        )
-        duration_ms = (perf_counter() - started) * 1000
-        _record_telemetry(
-            duration_ms=duration_ms,
-            cache_hit=False,
-            fallback=True,
-        )
-        _persist_telemetry_event(
-            settings=resolved_settings,
-            run_id=run_id,
-            material=material,
-            region=region,
-            duration_ms=duration_ms,
-            cache_hit=False,
-            fallback=True,
-            source="preflight",
-            event_handler=event_handler,
-        )
-        return fallback
+        return fail(reason, ["preflight_error: llm_runner_circuit_open"], reason, "preflight")
 
-    _emit_event(event_handler, "setup", "Creating crew pipeline")
-    crew = create_crew(material=material,
-                       region=region,
-                       settings=resolved_settings)
+    if resolved_settings.llm_preflight_enabled:
+        healthy, reason = _check_ollama_model_health(
+            base_url=str(resolved_settings.ollama_base_url),
+            model_name=_extract_model_name(resolved_model),
+            timeout_seconds=resolved_settings.llm_preflight_timeout_seconds,
+        )
+        if not healthy:
+            _emit_event(event_handler, "preflight", reason, "warning")
+            return fail(
+                f"LLM preflight failed: {reason}",
+                ["preflight_error: ollama_unhealthy_or_model_unavailable"],
+                reason,
+                "preflight",
+            )
 
-    _emit_event(event_handler, "execute", "Running CrewAI kickoff")
     try:
-        result = crew.kickoff(inputs={"material": material, "region": region})
+        report = audit_material(material, region, resolved_settings, event_handler)
         _register_llm_runner_success()
+    except (InvalidAnswerError, NoSuppliersError, ValidationError) as exc:
+        _emit_event(event_handler, "fallback", str(exc), "warning")
+        return fail(f"No valid report: {exc}", [type(exc).__name__], str(exc), "crew")
     except Exception as exc:  # noqa: BLE001
         error_text = str(exc)
         if resolved_settings.llm_sanitize_error_labels:
@@ -744,119 +676,16 @@ def run_audit(
                 recovery_seconds=resolved_settings.llm_runner_recovery_seconds,
             )
 
-        _emit_event(
-            event_handler,
-            "execute",
-            f"Crew execution failed: {type(exc).__name__}",
-            "warning",
+        error_name = type(exc).__name__
+        _emit_event(event_handler, "execute", f"Crew execution failed: {error_name}", "warning")
+        return fail(
+            f"Crew execution failed: {error_name}: {error_text}",
+            [f"execution_error: {error_name}"],
+            error_text,
+            "crew",
         )
-        fallback = _deterministic_fallback(
-            material=material,
-            region=region,
-            reason=("Crew execution failed before output validation: "
-                    f"{type(exc).__name__}: {error_text}"),
-            errors=[f"execution_error: {type(exc).__name__}"],
-            raw_result=error_text,
-        )
-        _cache_put(
-            key=key,
-            result=fallback,
-            max_entries=resolved_settings.cache_max_entries,
-        )
-        duration_ms = (perf_counter() - started) * 1000
-        _record_telemetry(
-            duration_ms=duration_ms,
-            cache_hit=False,
-            fallback=True,
-        )
-        _persist_telemetry_event(
-            settings=resolved_settings,
-            run_id=run_id,
-            material=material,
-            region=region,
-            duration_ms=duration_ms,
-            cache_hit=False,
-            fallback=True,
-            source="crew",
-            event_handler=event_handler,
-        )
-        return fallback
 
-    _emit_event(event_handler, "normalize", "Normalizing CrewAI output")
-
-    candidate_payloads = [
-        result,
-        getattr(result, "pydantic", None),
-        getattr(result, "json_dict", None),
-        getattr(result, "raw", None),
-    ]
-
-    validation_errors: list[str] = []
-    for index, candidate in enumerate(candidate_payloads, start=1):
-        report, error = _validate_report_candidate(candidate)
-        if report is not None:
-            duration_ms = (perf_counter() - started) * 1000
-            _emit_event(event_handler, "complete",
-                        "Validated ComplianceReport schema")
-            _cache_put(
-                key=key,
-                result=report,
-                max_entries=resolved_settings.cache_max_entries,
-            )
-            _record_telemetry(
-                duration_ms=duration_ms,
-                cache_hit=False,
-                fallback=False,
-            )
-            _persist_telemetry_event(
-                settings=resolved_settings,
-                run_id=run_id,
-                material=material,
-                region=region,
-                duration_ms=duration_ms,
-                cache_hit=False,
-                fallback=False,
-                source="crew",
-                event_handler=event_handler,
-            )
-            return report
-
-        if error:
-            validation_errors.append(f"candidate_{index}: {error}")
-
-    _emit_event(
-        event_handler,
-        "fallback",
-        "Returned deterministic fallback payload due to schema mismatch",
-        "warning",
-    )
-    fallback = _deterministic_fallback(
-        material=material,
-        region=region,
-        reason="Crew output did not match ComplianceReport schema",
-        errors=validation_errors,
-        raw_result=result,
-    )
-    _cache_put(
-        key=key,
-        result=fallback,
-        max_entries=resolved_settings.cache_max_entries,
-    )
-    duration_ms = (perf_counter() - started) * 1000
-    _record_telemetry(
-        duration_ms=duration_ms,
-        cache_hit=False,
-        fallback=True,
-    )
-    _persist_telemetry_event(
-        settings=resolved_settings,
-        run_id=run_id,
-        material=material,
-        region=region,
-        duration_ms=duration_ms,
-        cache_hit=False,
-        fallback=True,
-        source="crew",
-        event_handler=event_handler,
-    )
-    return fallback
+    _emit_event(event_handler, "complete", "Validated ComplianceReport schema")
+    _cache_put(key=key, report=report, max_entries=resolved_settings.cache_max_entries)
+    record(cache_hit=False, fallback=False, source="crew")
+    return report

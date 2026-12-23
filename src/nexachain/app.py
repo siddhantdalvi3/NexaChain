@@ -270,11 +270,11 @@ def main() -> None:
     events: list[dict[str, str]] = []
 
     with st.status("Running multi-agent audit...") as status_box:
-        _emit(status_box, "Phase 1 - Initializing crew",
+        _emit(status_box, "Starting the crew",
               settings.show_raw_thoughts)
         _record_event(
             events=events,
-            stage="phase_1",
+            stage="start",
             message="Initializing crew runtime",
             severity="info",
         )
@@ -311,7 +311,7 @@ def main() -> None:
 
         _record_event(
             events=events,
-            stage="phase_4",
+            stage="output",
             message="Building recommendation output",
             severity="info",
         )

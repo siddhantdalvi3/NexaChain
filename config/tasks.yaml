@@ -1,29 +1,43 @@
 supplier_discovery:
   description: >
-    Find 3 to 5 German suppliers for {material} in {region}. Use advanced query formulation,
-    prioritize official company websites and sustainability pages, and avoid duplicate entities.
+    Pick up to 3 companies that make or sell {material} from these search results. Prefer
+    companies in {region}. Skip directories, news sites, associations and duplicates.
+
+
+    {search_results}
   expected_output: >
-    A shortlist of 3 to 5 suppliers with company name, official website, location signal,
-    and one-line relevance note.
+    The result number and company name of each pick.
   agent: sourcing_specialist
 
-audit_suppliers:
+audit_supplier:
   description: >
-    Audit each shortlisted supplier against LkSG-aligned indicators:
-    carbon footprint disclosure, human rights policy evidence, and ISO certifications.
-    If sustainability evidence is missing, explicitly return warning status with rationale.
+    These numbered lines are from the website of {supplier}, grouped by criterion. For each
+    criterion, pick the one line that best shows what the company itself does or has.
+    Use Pass if the line supports the criterion and Fail if it contradicts it. If no line is
+    about the company itself, use Warning and line number 0.
+
+
+    Carbon footprint: the company states its emissions, a reduction or a target.
+
+    Human rights policy: the company has a policy, code of conduct or due diligence process.
+
+    ISO certifications: the company holds an ISO certificate.
+
+
+    {evidence}
   expected_output: >
-    Structured compliance output containing Pass, Fail, or Warning per criterion,
-    citations to evidence sources, and overall risk notes.
+    Status, one-sentence reason in English and line number for each of the three criteria.
   agent: lksg_compliance_auditor
 
-procurement_recommendation:
+supplier_recommendation:
   description: >
-    Synthesize the audit into a final recommendation report with bilingual sections
-    in German and English, including supplier ranking rationale and risk trade-offs.
-    Keep output concise: maximum 3 suppliers, short rationales, no long quotations,
-    and no section longer than 120 words.
+    Write a recommendation for buying {material} from this supplier. Use only the findings
+    below. Warning means that no evidence was found, not that the supplier breaks a rule.
+    Give up to 3 short risk flags in English. Then write one or two sentences in German and
+    the same in English.
+
+
+    {findings}
   expected_output: >
-    A compact JSON object for final recommendation data in DE/EN with clear next
-    actions for procurement, written in compact executive style.
+    Risk flags and the recommendation in German and English.
   agent: procurement_strategist

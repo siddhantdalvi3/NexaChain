@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 
 import tools.scrape_sovereign_tool as scrape_tools
 
@@ -164,3 +165,41 @@ def test_scrape_truncates_markdown(monkeypatch) -> None:
     result = tool.scrape("https://supplier.de")
 
     assert len(result.markdown) <= 300
+
+
+def test_scrape_finds_evidence_beyond_the_prompt_limit(monkeypatch) -> None:
+    payload = {"data": {"markdown": "Produkte\n" * 400 + "Zertifiziert nach ISO 14001"}}
+    monkeypatch.setattr(
+        scrape_tools.httpx,
+        "Client",
+        lambda timeout: _FakeClient(response=_FakeResponse(payload=payload)),
+    )
+
+    tool = scrape_tools.ScrapeSovereignTool(api_key="test-key", markdown_max_chars=200)
+    result = tool.scrape("https://supplier.de")
+
+    assert len(result.markdown) == 200
+    assert result.evidence_snippets == ["Zertifiziert nach ISO 14001"]
+
+
+@pytest.mark.parametrize(("status", "attempts"), [(410, 1), (429, 3), (503, 3)])
+def test_scrape_retries_only_errors_that_can_recover(
+        monkeypatch, status: int, attempts: int) -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(status)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        scrape_tools.httpx,
+        "Client",
+        lambda timeout: real_client(transport=httpx.MockTransport(handler)),
+    )
+
+    result = scrape_tools.ScrapeSovereignTool(
+        api_key="test-key", max_retries=2).scrape("https://supplier.de")
+
+    assert len(calls) == attempts
+    assert f"HTTP {status}" in result.warnings[0].message

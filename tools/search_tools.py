@@ -6,11 +6,13 @@ import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, Field, HttpUrl, ValidationError
 
 SERPER_SEARCH_ENDPOINT = "https://google.serper.dev/search"
+DOCUMENT_SUFFIXES = (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx")
 
 
 def _read_int_env(name: str, default: int) -> int:
@@ -99,18 +101,11 @@ def build_german_supplier_query(material: str, region: str) -> str:
     if not normalized_region:
         raise ValueError("region must not be empty")
 
-    parts = [
-        f'"{normalized_material}"',
-        f'"{normalized_region}"',
-        "supplier",
-        "manufacturer",
-        "Germany OR Deutschland",
-        "site:.de",
-        "(GmbH OR AG OR KG)",
-        "(Nachhaltigkeit OR sustainability)",
-        "(ISO 14001 OR ISO 45001 OR Menschenrechte)",
-    ]
-    return " ".join(parts)
+    return f"{normalized_material} Hersteller Lieferant {normalized_region} GmbH -filetype:pdf"
+
+
+def _is_document_link(link: str) -> bool:
+    return urlsplit(link).path.lower().endswith(DOCUMENT_SUFFIXES)
 
 
 def search_german_companies(
@@ -124,12 +119,14 @@ def search_german_companies(
     failure_threshold: int | None = None,
     recovery_seconds: int | None = None,
     snippet_max_chars: int | None = None,
+    query: str | None = None,
 ) -> SupplierSearchResponse:
     """Search for German companies relevant to a material and region.
 
+    `query` replaces the default query, for example to search one supplier's website.
     Returns a normalized response with warnings instead of raising on common runtime errors.
     """
-    query = build_german_supplier_query(material=material, region=region)
+    query = query or build_german_supplier_query(material=material, region=region)
     warnings: list[str] = []
     supplier_limit = min(max(limit, 1), 10)
     resolved_max_retries = (max_retries if max_retries is not None else
@@ -235,6 +232,8 @@ def search_german_companies(
 
         title = " ".join(str(row.get("title", "")).split())
         link = str(row.get("link", "")).strip()
+        if _is_document_link(link):
+            continue
         snippet = " ".join(str(row.get("snippet", "")).split())
         snippet = _strip_control_chars(snippet)
         snippet = _truncate_text(snippet, max(resolved_snippet_max_chars, 40))
@@ -253,7 +252,7 @@ def search_german_companies(
             suppliers.append(
                 SupplierCandidate(
                     name=title or "Unknown Supplier",
-                    website=link,
+                    website=HttpUrl(link),
                     snippet=snippet,
                     sustainability_hint=sustainability_hint,
                     source_rank=rank,

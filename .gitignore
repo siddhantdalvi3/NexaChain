@@ -8,7 +8,6 @@ __pycache__/
 .ruff_cache/
 .venv/
 .env
-uv.lock
 output/*.json
 output/*.jsonl
 output/*.md
@@ -16,4 +15,3 @@ output/*.md
 
 .DS_Store
 
-.github/

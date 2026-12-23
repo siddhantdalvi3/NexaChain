@@ -60,7 +60,11 @@ def _to_serializable_payload(result: Any) -> dict[str, Any]:
 def main() -> int:
     """Execute a crew run and persist results."""
     args = parse_args()
-    result = run_audit(material=args.material, region=args.region)
+    result = run_audit(
+        material=args.material,
+        region=args.region,
+        event_handler=lambda stage, message, _severity: print(f"[{stage}] {message}", flush=True),
+    )
     payload = _to_serializable_payload(result)
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -76,7 +80,7 @@ def main() -> int:
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2)
+        json.dump(payload, handle, indent=2, ensure_ascii=False)
 
     print(f"Saved audit output to {output_path}")
     return 0
